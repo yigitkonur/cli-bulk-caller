@@ -1,304 +1,173 @@
-"""
-Telnyx Call Service.
-
-Handles all call-related operations using the Telnyx API.
-"""
+"""Call registry shared by dial responses and early or standalone webhooks."""
 
 from __future__ import annotations
 
-import logging
 import threading
+from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Callable, Iterator, Optional
+from dataclasses import replace
 
 import telnyx
 
-from cli_bulk_caller.config import Settings
+from cli_bulk_caller.config import Settings, is_number
 from cli_bulk_caller.exceptions import CallError, TelnyxAPIError
 from cli_bulk_caller.models import Call, CallStatus
+from cli_bulk_caller.services.telnyx_adapter import TelnyxAdapter
 
-logger = logging.getLogger(__name__)
 
-
-class CallService:
-    """
-    Service for managing Telnyx calls.
-    
-    Provides methods for initiating calls, managing recordings,
-    and tracking active calls.
-    
-    Attributes:
-        settings: Application settings.
-        active_calls: Dictionary of active calls keyed by call_control_id.
-    """
-    
-    def __init__(self, settings: Settings) -> None:
-        """
-        Initialize the call service.
-        
-        Args:
-            settings: Application settings with Telnyx credentials.
-        """
-        self.settings = settings
-        self.active_calls: dict[str, Call] = {}
-        self._lock = threading.Lock()
-        
-        # Configure Telnyx API
-        telnyx.api_key = settings.telnyx_api_key
-        
-        logger.info("CallService initialized")
-    
-    def initiate_call(self, to_number: str) -> Call:
-        """
-        Initiate a call to the specified number.
-        
-        Args:
-            to_number: The destination phone number (E.164 format).
-            
-        Returns:
-            Call object representing the initiated call.
-            
-        Raises:
-            CallError: If the call cannot be initiated.
-            TelnyxAPIError: If the Telnyx API returns an error.
-        """
-        try:
-            logger.info(f"Initiating call to {to_number}")
-            
-            telnyx_call = telnyx.Call.create(
-                connection_id=self.settings.telnyx_connection_id,
-                to=to_number,
-                from_=self.settings.telnyx_from_number,
-            )
-            
-            call = Call(
-                call_control_id=telnyx_call.call_control_id,
-                to_number=to_number,
-                from_number=self.settings.telnyx_from_number,
-                status=CallStatus.INITIATED,
-            )
-            
-            with self._lock:
-                self.active_calls[call.call_control_id] = call
-            
-            logger.info(f"Call initiated: {call.call_control_id}")
-            return call
-            
-        except telnyx.error.TelnyxError as e:
-            error_msg = f"Failed to initiate call to {to_number}: {e}"
-            logger.error(error_msg)
-            raise TelnyxAPIError(error_msg, api_error=str(e))
-        except Exception as e:
-            error_msg = f"Unexpected error initiating call to {to_number}: {e}"
-            logger.error(error_msg)
-            raise CallError(error_msg, phone_number=to_number)
-    
-    def start_playback(self, call_control_id: str) -> None:
-        """
-        Start audio playback on an active call.
-        
-        Args:
-            call_control_id: The call control ID.
-            
-        Raises:
-            CallError: If the call is not found or playback fails.
-        """
-        call = self.get_call(call_control_id)
-        if not call:
-            raise CallError(f"Call not found: {call_control_id}", call_control_id=call_control_id)
-        
-        try:
-            logger.info(f"Starting playback on call {call_control_id}")
-            
-            telnyx_call = telnyx.Call()
-            telnyx_call.call_control_id = call_control_id
-            telnyx_call.playback_start(audio_url=self.settings.audio_url)
-            
-            logger.info(f"Playback started on call {call_control_id}")
-            
-        except telnyx.error.TelnyxError as e:
-            error_msg = f"Failed to start playback: {e}"
-            logger.error(error_msg)
-            raise TelnyxAPIError(error_msg, api_error=str(e))
-    
-    def start_recording(self, call_control_id: str) -> None:
-        """
-        Start recording an active call.
-        
-        Args:
-            call_control_id: The call control ID.
-            
-        Raises:
-            CallError: If the call is not found or recording fails.
-        """
-        call = self.get_call(call_control_id)
-        if not call:
-            raise CallError(f"Call not found: {call_control_id}", call_control_id=call_control_id)
-        
-        try:
-            logger.info(f"Starting recording on call {call_control_id}")
-            
-            telnyx_call = telnyx.Call()
-            telnyx_call.call_control_id = call_control_id
-            telnyx_call.record_start(
-                format=self.settings.recording_format,
-                channels=self.settings.recording_channels,
-            )
-            
-            call.mark_recording()
-            logger.info(f"Recording started on call {call_control_id}")
-            
-        except telnyx.error.TelnyxError as e:
-            error_msg = f"Failed to start recording: {e}"
-            logger.error(error_msg)
-            raise TelnyxAPIError(error_msg, api_error=str(e))
-    
-    def handle_call_answered(self, call_control_id: str) -> None:
-        """
-        Handle a call being answered.
-        
-        Starts playback and recording automatically.
-        
-        Args:
-            call_control_id: The call control ID.
-        """
-        call = self.get_call(call_control_id)
-        if call:
-            call.mark_answered()
-            
-        # Start playback and recording
-        self.start_playback(call_control_id)
-        self.start_recording(call_control_id)
-    
-    def handle_call_hangup(
-        self,
-        call_control_id: str,
-        duration: Optional[float] = None,
-    ) -> Optional[Call]:
-        """
-        Handle a call being hung up.
-        
-        Args:
-            call_control_id: The call control ID.
-            duration: Optional call duration in seconds.
-            
-        Returns:
-            The completed Call object, or None if not found.
-        """
-        call = self.get_call(call_control_id)
-        if call:
-            call.mark_completed(duration)
-            logger.info(f"Call completed: {call_control_id}, duration: {call.duration_seconds}s")
-        return call
-    
-    def set_recording_url(self, call_control_id: str, recording_url: str) -> Optional[Call]:
-        """
-        Set the recording URL for a completed call.
-        
-        Args:
-            call_control_id: The call control ID.
-            recording_url: URL to the recording file.
-            
-        Returns:
-            The updated Call object, or None if not found.
-        """
-        call = self.get_call(call_control_id)
-        if call:
-            call.recording_url = recording_url
-            logger.info(f"Recording URL set for call {call_control_id}")
-        return call
-    
-    def remove_call(self, call_control_id: str) -> Optional[Call]:
-        """
-        Remove a call from the active calls dictionary.
-        
-        Args:
-            call_control_id: The call control ID.
-            
-        Returns:
-            The removed Call object, or None if not found.
-        """
-        with self._lock:
-            return self.active_calls.pop(call_control_id, None)
-    
-    def get_call(self, call_control_id: str) -> Optional[Call]:
-        """
-        Get a call by its control ID.
-        
-        Args:
-            call_control_id: The call control ID.
-            
-        Returns:
-            The Call object, or None if not found.
-        """
-        with self._lock:
-            return self.active_calls.get(call_control_id)
-    
-    def get_all_active_calls(self) -> list[Call]:
-        """
-        Get all active calls.
-        
-        Returns:
-            List of all active Call objects.
-        """
-        with self._lock:
-            return list(self.active_calls.values())
-    
-    def initiate_calls_batch(
-        self,
-        numbers: list[str],
-        on_call_initiated: Optional[Callable[[Call], None]] = None,
-        on_call_failed: Optional[Callable[[str, Exception], None]] = None,
-    ) -> list[Call]:
-        """
-        Initiate calls to multiple numbers using thread pool.
-        
-        Args:
-            numbers: List of phone numbers to call.
-            on_call_initiated: Optional callback when a call is initiated.
-            on_call_failed: Optional callback when a call fails.
-            
-        Returns:
-            List of successfully initiated Call objects.
-        """
-        initiated_calls: list[Call] = []
-        
-        def process_number(number: str) -> Optional[Call]:
-            try:
-                call = self.initiate_call(number)
-                if on_call_initiated:
-                    on_call_initiated(call)
-                return call
-            except Exception as e:
-                logger.error(f"Failed to initiate call to {number}: {e}")
-                if on_call_failed:
-                    on_call_failed(number, e)
-                return None
-        
-        with ThreadPoolExecutor(max_workers=self.settings.max_workers) as executor:
-            futures = {executor.submit(process_number, num): num for num in numbers}
-            
-            for future in as_completed(futures):
-                result = future.result()
-                if result:
-                    initiated_calls.append(result)
-        
-        logger.info(f"Initiated {len(initiated_calls)}/{len(numbers)} calls successfully")
-        return initiated_calls
+def unique_numbers(lines: Iterable[str]) -> list[str]:
+    numbers: dict[str, None] = {}
+    for index, line in enumerate(lines, 1):
+        number = line.strip()
+        if not number:
+            continue
+        if not is_number(number):
+            raise ValueError(f"Invalid E.164 number on line {index}")
+        numbers[number] = None
+    return list(numbers)
 
 
 def load_numbers_from_file(filepath: str) -> list[str]:
-    """
-    Load phone numbers from a text file.
-    
-    Args:
-        filepath: Path to the file containing one number per line.
-        
-    Returns:
-        List of phone numbers.
-    """
-    with open(filepath) as f:
-        numbers = [line.strip() for line in f if line.strip()]
-    
-    logger.info(f"Loaded {len(numbers)} numbers from {filepath}")
-    return numbers
+    with open(filepath, encoding="utf-8-sig") as file:
+        return unique_numbers(file)
+
+
+class CallService:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.active_calls: dict[str, Call] = {}
+        self._legs: dict[str, str] = {}
+        self._control_legs: dict[str, str] = {}
+        self._recent: OrderedDict[str, None] = OrderedDict()
+        self._lock = threading.Lock()
+        self.adapter = TelnyxAdapter(settings)
+
+    def register(self, control: str, to: str, leg: str | None = None) -> Call:
+        with self._lock:
+            # A webhook may have arrived before dial() returned.
+            call = self.active_calls.setdefault(
+                control, Call(control, to, self.settings.telnyx_from_number, CallStatus.INITIATED)
+            )
+            if leg:
+                old = self._control_legs.get(control)
+                if old and old != leg:
+                    self._legs.pop(old, None)
+                self._control_legs[control] = leg
+                self._legs[leg] = control
+            return call
+
+    def initiate_call(self, to_number: str) -> Call:
+        if not is_number(to_number):
+            raise CallError("Invalid E.164 number")
+        try:
+            control, leg = self.adapter.dial(to_number)
+        except telnyx.APIStatusError as exc:
+            raise TelnyxAPIError(f"Dial failed (HTTP {exc.status_code})", exc.status_code) from None
+        except telnyx.TelnyxError:
+            raise TelnyxAPIError("Dial failed, delivery unknown") from None
+        return self.register(control, to_number, leg)
+
+    def get_call(self, call_control_id: str) -> Call | None:
+        with self._lock:
+            return self.active_calls.get(call_control_id)
+
+    def by_leg(self, leg: str) -> Call | None:
+        with self._lock:
+            return self.active_calls.get(self._legs.get(leg, ""))
+
+    def remove_call(self, call_control_id: str) -> Call | None:
+        with self._lock:
+            return self._forget(call_control_id)
+
+    def _forget(self, control: str) -> Call | None:
+        self._recent.pop(control, None)
+        if leg := self._control_legs.pop(control, None):
+            self._legs.pop(leg, None)
+        return self.active_calls.pop(control, None)
+
+    def retain_metadata(self, call: Call) -> None:
+        """Allow late recordings and dial responses without keeping transcripts in memory."""
+        with self._lock:
+            control = call.call_control_id
+            self.active_calls[control] = replace(call, recording_url=None, transcription=None)
+            self._recent[control] = None
+            if len(self._recent) > 1024:
+                expired, _ = self._recent.popitem(last=False)
+                self._forget(expired)
+
+    def get_all_active_calls(self) -> list[Call]:
+        with self._lock:
+            return [call for call in self.active_calls.values() if call.is_active]
+
+    def _require_call(self, control: str) -> Call:
+        call = self.get_call(control)
+        if not call:
+            raise CallError("Unknown call")
+        return call
+
+    def start_playback(self, call_control_id: str) -> None:
+        self._require_call(call_control_id)
+        self.adapter.playback(call_control_id)
+
+    def start_recording(self, call_control_id: str) -> None:
+        call = self._require_call(call_control_id)
+        self.adapter.record(call_control_id)
+        with self._lock:
+            if call.is_active:
+                call.mark_recording()
+
+    def handle_call_answered(self, call_control_id: str) -> None:
+        call = self._require_call(call_control_id)
+        with self._lock:
+            if not call.is_active or call.answered_at:
+                return
+            call.mark_answered()
+        self.start_playback(call_control_id)
+        if call.is_active:
+            self.start_recording(call_control_id)
+
+    def handle_call_hangup(
+        self, call_control_id: str, duration: float | None = None
+    ) -> Call | None:
+        with self._lock:
+            call = self.active_calls.get(call_control_id)
+            if call and call.is_active:
+                call.mark_completed(duration)
+            elif call and call.duration_seconds is None and duration is not None:
+                # A recording error can end processing before the phone hangs up.
+                call.duration_seconds = duration
+            return call
+
+    def set_recording_url(self, call_control_id: str, recording_url: str) -> Call | None:
+        with self._lock:
+            call = self.active_calls.get(call_control_id)
+            if call:
+                call.recording_url = recording_url
+            return call
+
+    def initiate_calls_batch(
+        self,
+        numbers: list[str],
+        on_call_initiated: Callable[[Call], None] | None = None,
+        on_call_failed: Callable[[str, Exception], None] | None = None,
+    ) -> list[Call]:
+        initiated = []
+        targets = unique_numbers(numbers)
+        with ThreadPoolExecutor(max_workers=self.settings.max_workers) as pool:
+            futures = {pool.submit(self.initiate_call, n): n for n in targets}
+            try:
+                for future in as_completed(futures):
+                    try:
+                        call = future.result()
+                    except Exception as exc:
+                        if on_call_failed:
+                            on_call_failed(futures[future], exc)
+                        continue
+                    initiated.append(call)
+                    if on_call_initiated:
+                        on_call_initiated(call)
+            finally:
+                for future in futures:
+                    future.cancel()
+        return initiated

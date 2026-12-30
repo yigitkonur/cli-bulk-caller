@@ -1,311 +1,166 @@
-"""
-OpenAI Transcription Service.
-
-Handles all transcription operations using OpenAI's Whisper API.
-"""
+"""Bounded audio ingestion and a single retry policy for local and remote inputs."""
 
 from __future__ import annotations
 
 import io
 import logging
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import BinaryIO, Callable, Generator, Optional, Union
+from typing import TypeVar
+from urllib.parse import urlsplit
 
 import httpx
-from openai import OpenAI
+import openai
+from openai import OpenAI, omit
 
 from cli_bulk_caller.config import Settings
-from cli_bulk_caller.exceptions import RecordingError, TranscriptionError
-from cli_bulk_caller.models import TranscriptionResult, TranscriptionStatus
+from cli_bulk_caller.exceptions import TranscriptionError
+from cli_bulk_caller.models import TranscriptionResult
 
 logger = logging.getLogger(__name__)
+SUPPORTED_AUDIO_FORMATS = frozenset(
+    {".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".wav", ".webm", ".ogg", ".flac"}
+)
+MAX_AUDIO_BYTES = 25_000_000
+T = TypeVar("T")
 
-# Supported audio formats for Whisper
-SUPPORTED_AUDIO_FORMATS = frozenset({
-    ".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".wav", ".webm", ".ogg", ".flac"
-})
+
+def is_audio_file(filepath: str | Path) -> bool:
+    return Path(filepath).suffix.lower() in SUPPORTED_AUDIO_FORMATS
+
+
+def check_size(size: int) -> None:
+    if size > MAX_AUDIO_BYTES:
+        raise TranscriptionError("Audio exceeds the 25 MB limit")
+    if size <= 0:
+        raise TranscriptionError("Empty audio file")
 
 
 class TranscriptionService:
-    """
-    Service for transcribing audio using OpenAI Whisper.
-    
-    Provides methods for transcribing individual files, URLs,
-    and batch processing directories.
-    
-    Attributes:
-        settings: Application settings.
-        client: OpenAI client instance.
-    """
-    
     def __init__(self, settings: Settings) -> None:
-        """
-        Initialize the transcription service.
-        
-        Args:
-            settings: Application settings with OpenAI credentials.
-        """
         self.settings = settings
-        self.client = OpenAI(api_key=settings.openai_api_key)
-        self._http_client = httpx.Client(timeout=60.0)
-        
-        logger.info("TranscriptionService initialized")
-    
-    def transcribe_file(
-        self,
-        filepath: Union[str, Path],
-        language: Optional[str] = None,
+        self.client = OpenAI(api_key=settings.openai_api_key, max_retries=0, timeout=120.0)
+        self._http_client = httpx.Client(timeout=30.0, follow_redirects=False)
+
+    def _retry(self, operation: Callable[[], T], stage: str) -> T:
+        for attempt in range(1, self.settings.max_retries + 1):
+            try:
+                return operation()
+            except (openai.APIStatusError, httpx.HTTPStatusError) as exc:
+                status = exc.response.status_code
+                message = f"{stage} failed (HTTP {status})"
+                if status not in (408, 409, 429) and status < 500:
+                    raise TranscriptionError(message) from None
+            except (openai.APIConnectionError, httpx.TransportError):
+                message = f"{stage} failed (connection error)"
+            except (openai.OpenAIError, httpx.HTTPError):
+                raise TranscriptionError(f"{stage} failed (invalid response)") from None
+            if attempt == self.settings.max_retries:
+                raise TranscriptionError(f"{message} after {attempt} attempts")
+            delay = min(30.0, self.settings.retry_delay * 2 ** (attempt - 1))
+            logger.warning("%s, retrying in %.1fs", message, delay)
+            time.sleep(delay)
+        raise TranscriptionError("MAX_RETRIES must be positive")
+
+    def _transcribe(
+        self, audio: io.BufferedReader | io.BytesIO, filename: str, language: str | None
     ) -> TranscriptionResult:
-        """
-        Transcribe a local audio file.
-        
-        Args:
-            filepath: Path to the audio file.
-            language: Optional language code (e.g., 'en', 'es').
-            
-        Returns:
-            TranscriptionResult with the transcribed text.
-            
-        Raises:
-            TranscriptionError: If transcription fails after all retries.
-        """
-        filepath = Path(filepath)
-        
-        if not filepath.exists():
-            return TranscriptionResult.failure(str(filepath), f"File not found: {filepath}")
-        
-        if filepath.suffix.lower() not in SUPPORTED_AUDIO_FORMATS:
-            return TranscriptionResult.failure(
-                str(filepath),
-                f"Unsupported audio format: {filepath.suffix}",
+        model = self.settings.transcription_model
+
+        def upload() -> str:
+            audio.seek(0)
+            response = self.client.audio.transcriptions.create(
+                model=model,
+                file=(Path(filename).name, audio),
+                languages=[language] if language and model == "gpt-transcribe" else omit,
+                language=language if language and model != "gpt-transcribe" else omit,
             )
-        
-        logger.info(f"Transcribing file: {filepath}")
-        
-        for attempt in range(self.settings.max_retries):
-            try:
-                with open(filepath, "rb") as audio_file:
-                    result = self._transcribe_audio_stream(
-                        audio_file,
-                        filename=filepath.name,
-                        language=language,
-                    )
-                    return TranscriptionResult.success(
-                        filename=str(filepath),
-                        text=result,
-                        language=language,
-                    )
-                    
-            except Exception as e:
-                wait_time = self.settings.retry_delay * (2 ** attempt)
-                logger.warning(
-                    f"Transcription attempt {attempt + 1}/{self.settings.max_retries} "
-                    f"failed for {filepath}: {e}. Retrying in {wait_time}s..."
-                )
-                
-                if attempt < self.settings.max_retries - 1:
-                    time.sleep(wait_time)
-        
-        error_msg = f"Transcription failed after {self.settings.max_retries} attempts"
-        logger.error(f"{error_msg}: {filepath}")
-        return TranscriptionResult.failure(str(filepath), error_msg)
-    
-    def transcribe_url(
-        self,
-        url: str,
-        filename: Optional[str] = None,
-        language: Optional[str] = None,
+            if not isinstance(response.text, str):
+                raise TranscriptionError("Transcription response missing text")
+            return response.text
+
+        return TranscriptionResult.success(
+            filename, self._retry(upload, "Transcription"), language=language
+        )
+
+    def transcribe_file(
+        self, filepath: str | Path, language: str | None = None
     ) -> TranscriptionResult:
-        """
-        Transcribe audio from a URL.
-        
-        Downloads the audio and transcribes it using Whisper.
-        
-        Args:
-            url: URL of the audio file.
-            filename: Optional filename for the result.
-            language: Optional language code.
-            
-        Returns:
-            TranscriptionResult with the transcribed text.
-            
-        Raises:
-            RecordingError: If the audio cannot be downloaded.
-            TranscriptionError: If transcription fails.
-        """
-        filename = filename or url.split("/")[-1] or "recording"
-        logger.info(f"Transcribing URL: {url}")
-        
-        for attempt in range(self.settings.max_retries):
-            try:
-                # Download the audio file
-                response = self._http_client.get(url)
-                response.raise_for_status()
-                
-                # Create a file-like object from the response
-                audio_data = io.BytesIO(response.content)
-                audio_data.name = filename  # OpenAI requires a filename
-                
-                result = self._transcribe_audio_stream(
-                    audio_data,
-                    filename=filename,
-                    language=language,
-                )
-                
-                return TranscriptionResult.success(
-                    filename=filename,
-                    text=result,
-                    language=language,
-                )
-                
-            except httpx.HTTPError as e:
-                error_msg = f"Failed to download audio from {url}: {e}"
-                logger.error(error_msg)
-                if attempt >= self.settings.max_retries - 1:
-                    return TranscriptionResult.failure(filename, error_msg)
-                    
-            except Exception as e:
-                wait_time = self.settings.retry_delay * (2 ** attempt)
-                logger.warning(
-                    f"Transcription attempt {attempt + 1}/{self.settings.max_retries} "
-                    f"failed for {url}: {e}. Retrying in {wait_time}s..."
-                )
-                
-                if attempt < self.settings.max_retries - 1:
-                    time.sleep(wait_time)
-        
-        error_msg = f"Transcription failed after {self.settings.max_retries} attempts"
-        logger.error(f"{error_msg}: {url}")
-        return TranscriptionResult.failure(filename, error_msg)
-    
-    def _transcribe_audio_stream(
-        self,
-        audio_stream: BinaryIO,
-        filename: str,
-        language: Optional[str] = None,
-    ) -> str:
-        """
-        Transcribe an audio stream using OpenAI Whisper.
-        
-        Args:
-            audio_stream: File-like object containing audio data.
-            filename: Name to use for the file.
-            language: Optional language code.
-            
-        Returns:
-            Transcribed text.
-        """
-        # Ensure the stream has a name attribute for OpenAI
-        if not hasattr(audio_stream, "name"):
-            audio_stream.name = filename
-        
-        kwargs = {"model": "whisper-1", "file": audio_stream}
-        if language:
-            kwargs["language"] = language
-        
-        response = self.client.audio.transcriptions.create(**kwargs)
-        return response.text
-    
+        path = Path(filepath)
+        try:
+            if not path.is_file():
+                raise TranscriptionError("File not found")
+            if not is_audio_file(path):
+                raise TranscriptionError("Unsupported audio format")
+            check_size(path.stat().st_size)
+            with path.open("rb") as audio:
+                return self._transcribe(audio, str(path), language)
+        except TranscriptionError as exc:
+            return TranscriptionResult.failure(str(path), str(exc))
+        except OSError:
+            return TranscriptionResult.failure(str(path), "Cannot read audio file")
+
+    def _download(self, url: str) -> io.BytesIO:
+        with self._http_client.stream(
+            "GET", url, headers={"Accept-Encoding": "identity"}
+        ) as response:
+            response.raise_for_status()
+            length = response.headers.get("content-length")
+            if length and length.isdecimal():
+                check_size(int(length))
+            audio = io.BytesIO()
+            for chunk in response.iter_bytes(65536):
+                check_size(audio.tell() + len(chunk))
+                audio.write(chunk)
+            check_size(audio.tell())
+            return audio
+
+    def transcribe_url(
+        self, url: str, filename: str | None = None, language: str | None = None
+    ) -> TranscriptionResult:
+        filename = filename or Path(urlsplit(url).path).name or "recording.mp3"
+        try:
+            with self._retry(lambda: self._download(url), "Recording download") as audio:
+                return self._transcribe(audio, filename, language)
+        except TranscriptionError as exc:
+            return TranscriptionResult.failure(filename, str(exc))
+        except httpx.InvalidURL:
+            return TranscriptionResult.failure(filename, "Invalid recording URL")
+
     def transcribe_directory(
         self,
-        directory: Union[str, Path],
-        language: Optional[str] = None,
-        on_complete: Optional[Callable[[TranscriptionResult], None]] = None,
-        on_progress: Optional[Callable[[int, int], None]] = None,
+        directory: str | Path,
+        language: str | None = None,
+        on_complete: Callable[[TranscriptionResult], None] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> list[TranscriptionResult]:
-        """
-        Transcribe all audio files in a directory.
-        
-        Args:
-            directory: Path to the directory containing audio files.
-            language: Optional language code for all files.
-            on_complete: Callback for each completed transcription.
-            on_progress: Callback for progress updates (completed, total).
-            
-        Returns:
-            List of TranscriptionResult objects.
-        """
-        directory = Path(directory)
-        
-        if not directory.exists():
-            raise TranscriptionError(f"Directory not found: {directory}")
-        
-        if not directory.is_dir():
-            raise TranscriptionError(f"Not a directory: {directory}")
-        
-        # Find all audio files
-        audio_files = list(self._find_audio_files(directory))
-        total = len(audio_files)
-        
-        if total == 0:
-            logger.warning(f"No audio files found in {directory}")
-            return []
-        
-        logger.info(f"Found {total} audio files to transcribe in {directory}")
-        
-        results: list[TranscriptionResult] = []
-        completed = 0
-        
-        def process_file(filepath: Path) -> TranscriptionResult:
-            return self.transcribe_file(filepath, language=language)
-        
-        with ThreadPoolExecutor(max_workers=self.settings.max_workers) as executor:
-            futures = {executor.submit(process_file, f): f for f in audio_files}
-            
+        folder = Path(directory)
+        if not folder.is_dir():
+            raise TranscriptionError(f"Not a directory: {folder}")
+        results = []
+        with ThreadPoolExecutor(max_workers=self.settings.max_workers) as pool:
+            futures = [
+                pool.submit(self.transcribe_file, p, language)
+                for p in folder.iterdir()
+                if p.is_file() and is_audio_file(p)
+            ]
             for future in as_completed(futures):
                 result = future.result()
                 results.append(result)
-                completed += 1
-                
                 if on_complete:
                     on_complete(result)
-                
                 if on_progress:
-                    on_progress(completed, total)
-                
-                status = "✓" if result.is_success else "✗"
-                logger.info(f"[{completed}/{total}] {status} {result.filename}")
-        
-        successful = sum(1 for r in results if r.is_success)
-        logger.info(f"Transcription complete: {successful}/{total} successful")
-        
+                    on_progress(len(results), len(futures))
         return results
-    
-    def _find_audio_files(self, directory: Path) -> Generator[Path, None, None]:
-        """
-        Find all supported audio files in a directory.
-        
-        Args:
-            directory: Directory to search.
-            
-        Yields:
-            Paths to audio files.
-        """
-        for filepath in directory.iterdir():
-            if filepath.is_file() and filepath.suffix.lower() in SUPPORTED_AUDIO_FORMATS:
-                yield filepath
-    
+
     def close(self) -> None:
-        """Clean up resources."""
         self._http_client.close()
-    
+        self.client.close()
+
     def __enter__(self) -> TranscriptionService:
         return self
-    
-    def __exit__(self, *args) -> None:
+
+    def __exit__(self, *_args: object) -> None:
         self.close()
-
-
-def is_audio_file(filepath: Union[str, Path]) -> bool:
-    """
-    Check if a file is a supported audio format.
-    
-    Args:
-        filepath: Path to check.
-        
-    Returns:
-        True if the file is a supported audio format.
-    """
-    return Path(filepath).suffix.lower() in SUPPORTED_AUDIO_FORMATS

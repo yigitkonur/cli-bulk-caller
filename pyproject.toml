@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "cli-bulk-caller"
 version = "2.0.0"
-description = "🎙️ Automated call-and-transcribe solution using Telnyx API and OpenAI Whisper"
+description = "🎙️ Automated call-and-transcribe solution using Telnyx API and OpenAI"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -15,7 +15,6 @@ authors = [
 keywords = [
     "telnyx",
     "openai",
-    "whisper",
     "transcription",
     "call",
     "voice",
@@ -41,10 +40,11 @@ classifiers = [
 ]
 
 dependencies = [
-    "telnyx>=2.0.0",
-    "openai>=1.0.0",
+    "telnyx[webhooks]>=4.195.0,<5",
+    "openai>=3.76.1,<4",
     "flask>=3.0.0",
-    "typer>=0.9.0",
+    "werkzeug>=3.1.0",
+    "typer>=0.29.1",
     "rich>=13.0.0",
     "python-dotenv>=1.0.0",
     "httpx>=0.25.0",
@@ -88,6 +88,7 @@ packages = ["src/cli_bulk_caller"]
 [tool.ruff]
 target-version = "py310"
 line-length = 100
+[tool.ruff.lint]
 select = [
     "E",      # pycodestyle errors
     "W",      # pycodestyle warnings
@@ -105,7 +106,7 @@ ignore = [
     "B905",   # zip strict
 ]
 
-[tool.ruff.isort]
+[tool.ruff.lint.isort]
 known-first-party = ["cli_bulk_caller"]
 
 [tool.black]
@@ -128,6 +129,7 @@ module = ["telnyx.*", "flask.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 python_files = ["test_*.py", "*_test.py"]
 python_functions = ["test_*"]

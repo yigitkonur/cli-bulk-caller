@@ -1,396 +1,217 @@
-"""
-Command Line Interface for Telnyx Transcribe.
-
-Provides commands for call management, transcription, and server operations.
-"""
+"""Command-line boundary. Resolve explicit flags before creating any provider client."""
 
 from __future__ import annotations
 
-import sys
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Any, NoReturn
 
 import typer
-from typing_extensions import Annotated
 
 from cli_bulk_caller import __version__
-from cli_bulk_caller.config import Settings, get_settings
-from cli_bulk_caller.exceptions import ConfigurationError
-from cli_bulk_caller.utils.console import Console, print_banner, create_progress_bar
+from cli_bulk_caller.config import Settings
+from cli_bulk_caller.exceptions import TelnyxTranscribeError
+from cli_bulk_caller.models import TranscriptionResult
 from cli_bulk_caller.utils.logging import setup_logging
 
-# Create CLI app
 app = typer.Typer(
     name="cli-bulk-caller",
-    help="🎙️ Automated call-and-transcribe solution using Telnyx & OpenAI Whisper.",
+    help="Telnyx calls and OpenAI file transcription.",
     add_completion=False,
     no_args_is_help=True,
-    rich_markup_mode="rich",
+    pretty_exceptions_show_locals=False,
 )
-
-console = Console()
+Output = Annotated[Path | None, typer.Option("--output", "-o", help="Output TSV path.")]
+Workers = Annotated[int | None, typer.Option("--workers", "-w", min=1, max=32)]
+Unsigned = Annotated[
+    bool, typer.Option("--allow-unsigned", help="Local development only. Requires a loopback host.")
+]
 
 
 def version_callback(value: bool) -> None:
-    """Print version and exit."""
     if value:
-        console.print(f"cli-bulk-caller version [bold cyan]{__version__}[/bold cyan]")
+        typer.echo(f"cli-bulk-caller version {__version__}")
         raise typer.Exit()
 
 
 @app.callback()
 def main(
     version: Annotated[
-        Optional[bool],
-        typer.Option(
-            "--version", "-v",
-            help="Show version and exit.",
-            callback=version_callback,
-            is_eager=True,
-        ),
-    ] = None,
+        bool, typer.Option("--version", "-v", callback=version_callback, is_eager=True)
+    ] = False,
     verbose: Annotated[
-        bool,
-        typer.Option("--verbose", "-V", help="Enable verbose logging."),
+        bool, typer.Option("--verbose", "-V", help="Enable verbose logging.")
     ] = False,
 ) -> None:
-    """
-    🎙️ Telnyx Transcribe - Automated Call & Transcription Service.
-    
-    Make calls, play audio, record, and transcribe automatically using
-    Telnyx for telephony and OpenAI Whisper for transcription.
-    """
-    log_level = "DEBUG" if verbose else "INFO"
-    setup_logging(level=log_level)
+    del version
+    setup_logging(level="DEBUG" if verbose else "INFO")
+
+
+def fail(message: str) -> NoReturn:
+    typer.echo(message, err=True)
+    raise typer.Exit(1)
+
+
+@contextmanager
+def command() -> Iterator[None]:
+    try:
+        yield
+    except (OSError, ValueError, TelnyxTranscribeError) as exc:
+        fail(str(exc))
+
+
+def configure(*, local: bool = False, server: bool = True, **flags: Any) -> Settings:
+    if local or not server:
+        flags["webhook_port"] = 5000  # No listener in these modes.
+    settings = Settings.from_env(
+        **{key: value for key, value in flags.items() if value is not None}
+    )
+    if local:
+        if flags.get("output_file") is None and "OUTPUT_FILE" not in os.environ:
+            settings.output_file = Path("transcriptions.tsv")
+        if flags.get("max_workers") is None and "MAX_WORKERS" not in os.environ:
+            settings.max_workers = 3
+    errors = (
+        settings.validate_for_transcription_only() if local else settings.validate(server=server)
+    )
+    if errors:
+        fail("\n".join(errors))
+    if settings.allow_unsigned:
+        typer.echo("Warning: local webhook signature verification is disabled.", err=True)
+    return settings
 
 
 @app.command()
 def call(
-    numbers_file: Annotated[
-        Path,
-        typer.Argument(
-            help="Path to file containing phone numbers (one per line).",
-            exists=True,
-            readable=True,
-        ),
-    ],
-    output: Annotated[
-        Path,
-        typer.Option("--output", "-o", help="Output file for transcriptions."),
-    ] = Path("results.tsv"),
-    workers: Annotated[
-        int,
-        typer.Option("--workers", "-w", help="Number of concurrent calls."),
-    ] = 5,
+    numbers_file: Annotated[Path, typer.Argument(exists=True, readable=True, dir_okay=False)],
+    output: Output = None,
+    workers: Workers = None,
     no_server: Annotated[
-        bool,
-        typer.Option("--no-server", help="Don't start the webhook server."),
+        bool, typer.Option("--no-server", help="Use a separate webhook server.")
     ] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Validate the batch offline. No calls or writes.")
+    ] = False,
+    allow_unsigned: Unsigned = False,
 ) -> None:
-    """
-    📞 Make calls to numbers from a file and transcribe recordings.
-    
-    Reads phone numbers from a file, initiates calls, plays audio,
-    records the calls, and transcribes the recordings using Whisper.
-    """
-    print_banner()
-    
-    # Load settings
-    settings = get_settings()
-    settings.output_file = output
-    settings.max_workers = workers
-    settings.numbers_file = numbers_file
-    
-    # Validate configuration
-    errors = settings.validate()
-    if errors:
-        console.error("Configuration errors:")
-        for error in errors:
-            console.print(f"  • {error}")
-        console.print("\n[dim]Set required environment variables or create a .env file.[/dim]")
-        raise typer.Exit(1)
-    
-    # Load numbers
+    """Place calls after validating the entire E.164 list."""
     from cli_bulk_caller.services.call_service import load_numbers_from_file
-    numbers = load_numbers_from_file(str(numbers_file))
-    
-    if not numbers:
-        console.error("No phone numbers found in file.")
-        raise typer.Exit(1)
-    
-    console.info(f"Loaded [bold]{len(numbers)}[/bold] phone numbers from {numbers_file}")
-    console.info(f"Output will be written to [bold]{output}[/bold]")
-    
-    # Initialize application
-    from cli_bulk_caller.app import Application
-    application = Application(settings)
-    
-    # Start calls
-    console.info("Starting calls...")
-    
-    with create_progress_bar() as progress:
-        task = progress.add_task("Initiating calls", total=len(numbers))
-        
-        def on_call_initiated(call):
-            progress.advance(task)
-        
-        def on_call_failed(number, error):
-            progress.advance(task)
-            console.warning(f"Failed to call {number}: {error}")
-        
-        calls = application.call_service.initiate_calls_batch(
-            numbers,
-            on_call_initiated=on_call_initiated,
-            on_call_failed=on_call_failed,
+
+    with command():
+        numbers = load_numbers_from_file(str(numbers_file))
+        if not numbers:
+            fail("No phone numbers found.")
+        if dry_run:
+            typer.echo(f"Dry run: {len(numbers)} unique numbers. No calls made.")
+            return
+        from cli_bulk_caller.app import Application
+
+        settings = configure(
+            output_file=output,
+            max_workers=workers,
+            numbers_file=numbers_file,
+            allow_unsigned=allow_unsigned,
+            server=not no_server,
         )
-    
-    console.success(f"Initiated [bold]{len(calls)}[/bold] calls successfully")
-    
-    if not no_server:
-        console.info(f"Starting webhook server on port [bold]{settings.webhook_port}[/bold]...")
-        console.print("[dim]Press Ctrl+C to stop the server[/dim]\n")
-        
+        application = Application(settings)
         try:
-            application.run_server()
-        except KeyboardInterrupt:
-            console.print("\n")
-            console.info("Shutting down...")
+            application.output_service.prepare(calls=True)
+            with nullcontext() if no_server else application.listening() as listener:
+                if listener:
+                    typer.echo(f"Listening on {settings.webhook_host}:{listener.server_port}")
+                calls = application.start_calls(numbers)
+                typer.echo(
+                    f"Initiated {len(calls)}/{len(numbers)} calls. {application.dial_failures} failed."
+                )
+                if listener and calls:
+                    typer.echo("Press Ctrl+C to stop and drain accepted work.")
+                    application.wait()
         finally:
             application.cleanup()
-    
-    console.success("Done!")
+        if application.dial_failures or application.handler.failures:
+            fail(f"Call processing failed. Check {application.output_service.failure_path}")
 
 
 @app.command()
 def transcribe(
-    source: Annotated[
-        Path,
-        typer.Argument(
-            help="Path to audio file or directory containing audio files.",
-            exists=True,
-        ),
-    ],
-    output: Annotated[
-        Path,
-        typer.Option("--output", "-o", help="Output file for transcriptions."),
-    ] = Path("transcriptions.tsv"),
-    workers: Annotated[
-        int,
-        typer.Option("--workers", "-w", help="Number of concurrent transcriptions."),
-    ] = 3,
+    source: Annotated[Path, typer.Argument(exists=True, readable=True)],
+    output: Output = None,
+    workers: Workers = None,
     language: Annotated[
-        Optional[str],
-        typer.Option("--language", "-l", help="Language code (e.g., 'en', 'es')."),
+        str | None, typer.Option("--language", "-l", help="ISO 639-1 language hint.")
     ] = None,
 ) -> None:
-    """
-    🎧 Transcribe audio files using OpenAI Whisper.
-    
-    Transcribe a single audio file or all audio files in a directory.
-    Supports MP3, MP4, WAV, M4A, WEBM, OGG, and FLAC formats.
-    """
-    print_banner()
-    
-    # Load settings
-    settings = get_settings()
-    settings.output_file = output
-    settings.max_workers = workers
-    
-    # Validate for transcription
-    errors = settings.validate_for_transcription_only()
-    if errors:
-        console.error("Configuration errors:")
-        for error in errors:
-            console.print(f"  • {error}")
-        console.print("\n[dim]Set OPENAI_API_KEY environment variable or create a .env file.[/dim]")
-        raise typer.Exit(1)
-    
-    console.info(f"Transcribing [bold]{source}[/bold]")
-    console.info(f"Output will be written to [bold]{output}[/bold]")
-    
-    # Initialize services
-    from cli_bulk_caller.services import TranscriptionService, OutputService
-    
-    transcription_service = TranscriptionService(settings)
-    output_service = OutputService(output)
-    
-    try:
-        if source.is_file():
-            # Single file transcription
-            console.info("Transcribing single file...")
-            
-            with console.status("Transcribing..."):
-                result = transcription_service.transcribe_file(source, language=language)
-            
+    """Transcribe one local audio file or a directory."""
+    from cli_bulk_caller.services import OutputService, TranscriptionService
+
+    with command():
+        settings = configure(local=True, output_file=output, max_workers=workers)
+        output_service = OutputService(settings.output_file)
+        output_service.prepare(calls=False)
+
+        def complete(result: TranscriptionResult) -> None:
             if result.is_success:
                 output_service.write_transcription_result(result)
-                console.success(f"Transcription complete: {len(result.text)} characters")
-                console.print(f"\n[dim]{result.text[:500]}{'...' if len(result.text) > 500 else ''}[/dim]")
             else:
-                console.error(f"Transcription failed: {result.error_message}")
-                raise typer.Exit(1)
-        else:
-            # Directory transcription
-            console.info("Scanning directory for audio files...")
-            
-            results = []
-            
-            with create_progress_bar() as progress:
-                task = progress.add_task("Transcribing", total=None)
-                
-                def on_complete(result):
-                    if result.is_success:
-                        output_service.write_transcription_result(result)
-                    results.append(result)
-                
-                def on_progress(completed, total):
-                    progress.update(task, total=total, completed=completed)
-                
-                transcription_service.transcribe_directory(
-                    source,
-                    language=language,
-                    on_complete=on_complete,
-                    on_progress=on_progress,
-                )
-            
-            # Print summary
-            successful = sum(1 for r in results if r.is_success)
-            failed = len(results) - successful
-            
-            console.print("")
-            console.success(f"Transcription complete: [bold]{successful}[/bold] successful, [bold]{failed}[/bold] failed")
-            
-            # Show results table
-            if results:
-                table_data = [
-                    [
-                        Path(r.filename).name[:30],
-                        "✓" if r.is_success else "✗",
-                        f"{len(r.text)} chars" if r.is_success else r.error_message or "Error",
-                    ]
-                    for r in results[:10]  # Show first 10
-                ]
-                console.table(
-                    table_data,
-                    headers=["File", "Status", "Result"],
-                    title="Results Summary",
-                )
-                
-                if len(results) > 10:
-                    console.print(f"[dim]... and {len(results) - 10} more files[/dim]")
-    
-    finally:
-        transcription_service.close()
-        output_service.finalize()
-    
-    console.success("Done!")
+                typer.echo(f"{result.filename}: {result.error_message}", err=True)
+
+        with TranscriptionService(settings) as service:
+            if source.is_file():
+                result = service.transcribe_file(source, language)
+                complete(result)
+                results = [result]
+                if result.is_success:
+                    typer.echo(result.text[:500])
+            else:
+                results = service.transcribe_directory(source, language, on_complete=complete)
+        if not results:
+            fail("No supported audio files found.")
+        successful = sum(result.is_success for result in results)
+        typer.echo(
+            f"{successful} successful, {len(results)-successful} failed. Output: {settings.output_file}"
+        )
+        if successful != len(results):
+            raise typer.Exit(1)
 
 
 @app.command()
 def server(
-    port: Annotated[
-        int,
-        typer.Option("--port", "-p", help="Port to run the server on."),
-    ] = 5000,
-    host: Annotated[
-        str,
-        typer.Option("--host", "-h", help="Host to bind the server to."),
-    ] = "0.0.0.0",
-    output: Annotated[
-        Path,
-        typer.Option("--output", "-o", help="Output file for transcriptions."),
-    ] = Path("results.tsv"),
+    port: Annotated[int | None, typer.Option("--port", "-p", min=1, max=65535)] = None,
+    host: Annotated[str | None, typer.Option("--host", "-h")] = None,
+    output: Output = None,
+    allow_unsigned: Unsigned = False,
 ) -> None:
-    """
-    🌐 Start the webhook server to receive Telnyx events.
-    
-    Runs a Flask server that handles incoming webhook events from Telnyx
-    for call management and recording transcription.
-    """
-    print_banner()
-    
-    # Load settings
-    settings = get_settings()
-    settings.webhook_port = port
-    settings.webhook_host = host
-    settings.output_file = output
-    
-    # Validate configuration
-    errors = settings.validate()
-    if errors:
-        console.warning("Configuration warnings (some features may not work):")
-        for error in errors:
-            console.print(f"  • {error}")
-        console.print("")
-    
-    console.info(f"Starting webhook server on [bold]{host}:{port}[/bold]")
-    console.info(f"Output will be written to [bold]{output}[/bold]")
-    console.print("\n[dim]Press Ctrl+C to stop the server[/dim]\n")
-    
-    from cli_bulk_caller.app import create_app
-    
-    flask_app = create_app(settings)
-    
-    try:
-        flask_app.run(host=host, port=port, debug=False)
-    except KeyboardInterrupt:
-        console.print("\n")
-        console.info("Shutting down...")
-    
-    console.success("Server stopped.")
+    """Receive webhooks for a dedicated Telnyx connection."""
+    from cli_bulk_caller.app import Application
+
+    with command():
+        settings = configure(
+            webhook_host=host, webhook_port=port, output_file=output, allow_unsigned=allow_unsigned
+        )
+        application = Application(settings)
+        try:
+            application.output_service.prepare(calls=True)
+            typer.echo(
+                f"Starting server on {settings.webhook_host}:{settings.webhook_port}. Output: {settings.output_file}"
+            )
+            application.run_server()
+        finally:
+            application.cleanup()
+        if application.handler.failures:
+            fail(f"Webhook processing failed. Check {application.output_service.failure_path}")
 
 
 @app.command()
-def validate():
-    """
-    ✅ Validate your configuration and API keys.
-    
-    Checks that all required environment variables are set
-    and optionally tests API connectivity.
-    """
-    print_banner()
-    
-    settings = get_settings()
-    
-    console.header("Configuration Validation")
-    
-    # Check all settings
-    checks = [
-        ("TELNYX_API_KEY", bool(settings.telnyx_api_key)),
-        ("TELNYX_CONNECTION_ID", bool(settings.telnyx_connection_id)),
-        ("TELNYX_FROM_NUMBER", bool(settings.telnyx_from_number)),
-        ("OPENAI_API_KEY", bool(settings.openai_api_key)),
-        ("AUDIO_URL", bool(settings.audio_url)),
-    ]
-    
-    all_valid = True
-    for name, valid in checks:
-        status = "[green]✓[/green]" if valid else "[red]✗[/red]"
-        console.print(f"  {status} {name}")
-        if not valid:
-            all_valid = False
-    
-    console.print("")
-    
-    if all_valid:
-        console.success("All configuration is valid!")
-    else:
-        console.warning("Some configuration is missing.")
-        console.print("\n[dim]Create a .env file with the missing values:[/dim]")
-        console.print("""
-```
-TELNYX_API_KEY=your_telnyx_api_key
-TELNYX_CONNECTION_ID=your_connection_id
-TELNYX_FROM_NUMBER=+1234567890
-OPENAI_API_KEY=your_openai_api_key
-AUDIO_URL=https://example.com/audio.mp3
-```
-""")
-        raise typer.Exit(1)
+def validate() -> None:
+    """Check full call and signed server configuration offline."""
+    with command():
+        configure()
+        typer.echo("Call and webhook settings valid. Provider credentials were not tested.")
 
 
 def run() -> None:
-    """Entry point for the CLI."""
     app()
 
 
