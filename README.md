@@ -1,191 +1,150 @@
-bulk outbound calls with automatic transcription. places calls via Telnyx, plays a prompt, records the response, downloads the audio, and runs it through OpenAI Whisper. results stream to a TSV file as they complete.
+# cli-bulk-caller
 
-```bash
-cli-bulk-caller call numbers.txt
+Transcribe local audio or play a prompt and transcribe responses on authorized Telnyx calls.
+Use only numbers you have permission to call and record. Calls and transcription can incur charges.
+
+## Install and inspect a batch offline
+
+Python 3.10 or newer. Both command names and the module entry point use the same CLI.
+
+```sh
+python -m pip install .
+cli-bulk-caller --help
+tt --version
+python -m cli_bulk_caller call numbers.txt --dry-run
 ```
 
-also works as a standalone transcriber for local audio files — no Telnyx needed.
+Use one E.164 number per line, including the leading `+`. Blank lines and surrounding
+whitespace are ignored. The entire list must pass syntax checks before dialing. Duplicate
+numbers are collapsed in input order. Dry run only reports the unique count. It needs
+no credentials, opens no listener and writes no results. It cannot verify ownership,
+reachability or permission.
 
-[![python](https://img.shields.io/badge/python-3.10+-93450a.svg?style=flat-square)](https://www.python.org/)
-[![Flask](https://img.shields.io/badge/Flask-3.0+-93450a.svg?style=flat-square)](https://flask.palletsprojects.com/)
-[![license](https://img.shields.io/badge/license-MIT-grey.svg?style=flat-square)](https://opensource.org/licenses/MIT)
+## Local transcription
 
----
+Set `OPENAI_API_KEY` in the environment or in a `.env` file in the working directory.
+No Telnyx account is needed.
 
-## how it works
-
-```
-numbers.txt
-  → telnyx.Call.create() per number (thread pool, concurrent)
-  → call answered → playback_start(audio_url) + record_start()
-  → Telnyx fires webhook: call.recording.saved
-  → download recording → OpenAI Whisper transcription
-  → append result to TSV
+```sh
+tt transcribe recording.mp3
+tt transcribe ./recordings --language tr --workers 3 --output notes.tsv
 ```
 
-a Flask server handles the Telnyx webhook lifecycle. the whole pipeline is event-driven — calls fan out, webhooks come back, transcriptions stream to disk. nothing is batched at the end.
+The directory scan is nonrecursive. Supported files are MP3, WAV, M4A, OGG, FLAC,
+WEBM, MP4, MPEG and MPGA. Empty files and audio larger than 25,000,000 bytes fail
+before upload. The default [OpenAI transcription model](https://developers.openai.com/api/docs/guides/speech-to-text)
+is `gpt-transcribe`. The optional ISO 639-1 hint is sent as `languages` for this
+model and as `language` for legacy models explicitly configured by the operator.
+With no hint, the model detects the language. The TSV language column records the hint.
 
-## what it does
+The SDK's implicit retries are disabled. Connection failures, 408, 409, 429 and 5xx
+responses get exponential backoff capped at 30 seconds per delay. Upload retries
+rewind the same audio. Authentication and other permanent errors stop immediately.
+A mixed directory keeps successful rows and exits nonzero, as does an empty scan.
 
-- **concurrent outbound calls** — reads E.164 numbers from a file, fans out via thread pool
-- **automatic playback + recording** — plays your audio prompt on answer, starts recording simultaneously
-- **webhook-driven pipeline** — Flask server reacts to Telnyx events (`call.answered`, `call.hangup`, `call.recording.saved`)
-- **Whisper transcription** — downloads recording, sends to `whisper-1`, writes result immediately
-- **standalone file transcription** — skip Telnyx entirely, transcribe local files or directories
-- **exponential backoff** — retries transcription up to 10 times with `delay * 2^attempt`
-- **thread-safe incremental output** — results written as they complete, not held in memory
-- **multi-format output** — TSV (default), CSV, or newline-delimited JSON
+## Calls and webhooks
 
-## install
+Copy `.env.example` to `.env` and replace the placeholders. Use a dedicated outbound
+Telnyx connection. Configure its public HTTPS webhook URL to forward to `/webhook`
+with the original body and signature headers intact. Keep the local listener behind
+an appropriate HTTP front end. The bundled Werkzeug listener is for development.
+Use `cli_bulk_caller.app:create_app()` with a single-process WSGI server for deployment.
+On graceful worker shutdown call `app.extensions["cli_bulk_caller"].cleanup()`.
 
-```bash
-git clone https://github.com/yigitkonur/cli-bulk-caller.git
-cd cli-bulk-caller
-pip install .
+```sh
+tt validate
+tt call numbers.txt --dry-run
+# The following command actually dials. Run only after checking the batch and webhook.
+tt call numbers.txt --output calls.tsv
 ```
 
-this registers two CLI commands: `cli-bulk-caller` and `tt` (short alias).
+`validate` checks the full signed server configuration offline. It does not authenticate
+to a provider. The integrated listener binds before the first dial. Bind failure stops
+the batch. The listener and dialer share one registry. Each [Telnyx dial](https://developers.telnyx.com/api-reference/call-commands/dial)
+uses a stable command ID derived from the connection, caller and destination. No SDK
+dial retry occurs. After a timeout check the provider before trying again, since the
+call may have started. Provider duplicate suppression is not a local guarantee.
 
-### configure
+Leave the process running while awaiting events. Ctrl+C while listening stops intake
+and drains accepted jobs. To use a separate listener, start `tt server` first, then
+use `tt call numbers.txt --no-server`. Use distinct output paths for separate processes.
+The listener owns transcription results. The dialer reports its own initiation failures.
 
-copy the example and fill it in:
+| Command | Options |
+| --- | --- |
+| All | `--version/-v`, `--verbose/-V` before the subcommand |
+| `call <numbers_file>` | `--output/-o`, `--workers/-w`, `--no-server`, `--dry-run`, `--allow-unsigned` |
+| `server` | `--host/-h`, `--port/-p`, `--output/-o`, `--allow-unsigned` |
+| `transcribe <source>` | `--output/-o`, `--workers/-w`, `--language/-l` |
+| `validate` | No options |
 
-```bash
-cp .env.example .env
+Explicit flags take precedence over the environment, then the working directory's
+`.env`, then defaults. If switching between local files and calls, select separate
+TSV files. In particular, `OUTPUT_FILE` now applies to both modes.
+
+| Setting | Default or requirement |
+| --- | --- |
+| `OPENAI_API_KEY` | Required except for dry run |
+| `TRANSCRIPTION_MODEL` | `gpt-transcribe` |
+| `TELNYX_API_KEY`, `TELNYX_CONNECTION_ID` | Required for calls and server |
+| `TELNYX_FROM_NUMBER`, `AUDIO_URL` | E.164 caller and HTTP(S) prompt URL for calls and server |
+| `TELNYX_PUBLIC_KEY` | Base64 Ed25519 verification key for the listener |
+| `WEBHOOK_HOST`, `WEBHOOK_PORT` | `0.0.0.0`, `5000` (1–65535) |
+| `OUTPUT_FILE` | `results.tsv` for calls, `transcriptions.tsv` for local files |
+| `MAX_WORKERS` | 5 for calls, 3 for local files (1–32) |
+| `RECORDING_FORMAT`, `RECORDING_CHANNELS` | `mp3` or `wav`, `single` or `dual` |
+| `MAX_RETRIES`, `RETRY_DELAY` | 10 attempts per download or upload (1–10), initial delay 2 seconds |
+
+## Delivery and recovery
+
+- GET `/`, `/health` and `/webhook/health` are health checks. `/health` includes
+  active calls and failed events.
+- POST `/webhook` (with or without trailing slash) accepts Telnyx event envelopes.
+  POST `/webhook/call-recording-saved` also accepts a bare recording payload.
+  The [Telnyx Python SDK](https://github.com/team-telnyx/telnyx-python) checks the
+  Ed25519 signature and timestamp before processing. Missing, invalid or expired
+  signatures receive 401. Only for isolated local fixtures, `--allow-unsigned`
+  requires binding to `127.0.0.1` or `::1`. Never expose that mode via a proxy.
+- `call.initiated` and `call.answered` identify the call. Answer starts playback
+  followed by recording. `call.hangup` records duration when available.
+  `call.recording.saved` uses `recording_urls` or `public_recording_urls` and
+  correlates by control or leg ID. Downloads require HTTPS except for loopback
+  fixtures on a loopback listener. Redirects are disabled. Unknown calls require
+  the configured caller in `from` and a valid `to`. Foreign connections and inbound
+  events are ignored. Recent completed call metadata is kept for late events
+  (up to 1,024 calls). A restart loses in-memory call metadata.
+- A 200 response with `queued` acknowledges admission. Jobs run in order per call.
+  Controls and recordings use separate worker pools. Full or closing queues return
+  503. The queue is memory-only. A hard stop can lose acknowledged jobs.
+- Call TSV columns remain **From Number**, **To Number**, **Transcription** and
+  **Duration (seconds)**. Missing duration is written as zero. File TSV columns are
+  **Filename**, **Transcription**, **Duration (seconds)** and **Language**.
+  Use a TSV reader that understands quoted tabs and newlines. Existing compatible
+  files are appended and flushed per row. Other headers are rejected. Python
+  `OutputService` also supports CSV, JSON arrays and JSON Lines (`jsonl`).
+- `<output>.failures.tsv` records failed numbers, stage and sanitized reason.
+  Review failures separately. Successful and reported failed events get hashed
+  receipts in `<output>.receipts.sqlite3`. Keep this file with its results across
+  restarts. Duplicate event or recording IDs are suppressed, falling back to one
+  recording per leg or control when no recording ID exists. A process crash between
+  writing the TSV and committing its receipt can leave a row without a receipt.
+  Reconcile output before replay. Use one server process per output, and protect
+  output directories as sensitive data.
+
+## Development
+
+```sh
+python -m pip install -e '.[dev]'
+pytest
+ruff check src tests
+black --check src tests
+mypy src
+uv build --wheel
 ```
 
-```env
-# required for call mode
-TELNYX_API_KEY=your_telnyx_api_key
-TELNYX_CONNECTION_ID=your_connection_id
-TELNYX_FROM_NUMBER=+1234567890
-AUDIO_URL=https://example.com/prompt.mp3
+Tests use synthetic fixtures, temporary working directories and loopback-only
+provider endpoints. No live provider account is required.
 
-# required always
-OPENAI_API_KEY=your_openai_api_key
-
-# optional
-WEBHOOK_HOST=0.0.0.0
-WEBHOOK_PORT=5000
-OUTPUT_FILE=results.tsv
-MAX_WORKERS=5
-RECORDING_FORMAT=mp3
-RECORDING_CHANNELS=single
-MAX_RETRIES=10
-RETRY_DELAY=2.0
-```
-
-## usage
-
-### place calls and transcribe
-
-```bash
-cli-bulk-caller call numbers.txt
-cli-bulk-caller call numbers.txt --output calls.tsv --workers 10
-```
-
-`numbers.txt` is one E.164 phone number per line.
-
-### transcribe local files
-
-```bash
-cli-bulk-caller transcribe recording.mp3
-cli-bulk-caller transcribe ./recordings/ --workers 3 --language en
-```
-
-supports `.mp3`, `.wav`, `.m4a`, `.ogg`, `.flac`, `.webm`, `.mp4`, `.mpeg`, `.mpga`.
-
-### run webhook server standalone
-
-```bash
-cli-bulk-caller server --port 5000 --host 0.0.0.0 --output results.tsv
-```
-
-### validate config
-
-```bash
-cli-bulk-caller validate
-```
-
-prints a checklist of which required env vars are set.
-
-## CLI reference
-
-### `call <numbers_file>`
-
-| flag | default | description |
-|:---|:---|:---|
-| `--output / -o` | `results.tsv` | output file path |
-| `--workers / -w` | `5` | concurrent calls |
-| `--no-server` | — | skip starting the webhook server |
-
-### `transcribe <source>`
-
-| flag | default | description |
-|:---|:---|:---|
-| `--output / -o` | `transcriptions.tsv` | output file path |
-| `--workers / -w` | `3` | concurrent transcriptions |
-| `--language / -l` | auto-detect | BCP-47 language hint for Whisper (e.g. `en`, `es`, `tr`) |
-
-### `server`
-
-| flag | default | description |
-|:---|:---|:---|
-| `--port / -p` | `5000` | webhook server port |
-| `--host / -h` | `0.0.0.0` | webhook server host |
-| `--output / -o` | `results.tsv` | output file path |
-
-## webhook endpoints
-
-| method | path | description |
-|:---|:---|:---|
-| `GET` | `/health` | health check, returns active call count |
-| `POST` | `/webhook` | main Telnyx event receiver |
-| `POST` | `/webhook/call-recording-saved` | dedicated recording-saved handler |
-| `GET` | `/webhook/health` | blueprint health check |
-
-the webhook server must be publicly reachable for Telnyx to deliver events. use ngrok, a reverse proxy, or deploy to a server with a public IP.
-
-## project structure
-
-```
-src/cli_bulk_caller/
-  __init__.py              — package root
-  __main__.py              — python -m support
-  app.py                   — Flask app factory + orchestrator
-  cli.py                   — Typer CLI (call, transcribe, server, validate)
-  config.py                — settings dataclass, env loading, validation
-  exceptions.py            — custom exception hierarchy
-  models.py                — Call, TranscriptionResult, CallTranscriptionResult
-  services/
-    call_service.py        — Telnyx call lifecycle + thread pool fan-out
-    transcription_service.py — Whisper interface, URL download, directory batch
-    output_service.py      — thread-safe TSV/CSV/JSON writer
-  utils/
-    console.py             — Rich terminal UI
-    logging.py             — logging config
-  webhooks/
-    handlers.py            — webhook dispatch + Flask blueprint
-```
-
-## configuration reference
-
-| variable | required | default | description |
-|:---|:---|:---|:---|
-| `TELNYX_API_KEY` | call mode | — | Telnyx API key |
-| `TELNYX_CONNECTION_ID` | call mode | — | Telnyx connection/SIP trunk ID |
-| `TELNYX_FROM_NUMBER` | call mode | — | caller ID (E.164) |
-| `OPENAI_API_KEY` | always | — | OpenAI API key for Whisper |
-| `AUDIO_URL` | call mode | — | URL of audio prompt played on answer |
-| `WEBHOOK_HOST` | no | `0.0.0.0` | Flask server host |
-| `WEBHOOK_PORT` | no | `5000` | Flask server port |
-| `OUTPUT_FILE` | no | `results.tsv` | output file path |
-| `MAX_WORKERS` | no | `5` | max concurrent calls/transcriptions |
-| `RECORDING_FORMAT` | no | `mp3` | `mp3` or `wav` |
-| `RECORDING_CHANNELS` | no | `single` | `single` or `dual` |
-| `MAX_RETRIES` | no | `10` | max Whisper retry attempts |
-| `RETRY_DELAY` | no | `2.0` | base delay (seconds) for exponential backoff |
-
-## license
+## License
 
 MIT

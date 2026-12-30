@@ -1,8 +1,9 @@
 # Core dependencies
-telnyx>=2.0.0
-openai>=1.0.0
+telnyx[webhooks]>=4.195.0,<5
+openai>=3.76.1,<4
 flask>=3.0.0
-typer>=0.9.0
+werkzeug>=3.1.0
+typer>=0.29.1
 rich>=13.0.0
 python-dotenv>=1.0.0
 httpx>=0.25.0

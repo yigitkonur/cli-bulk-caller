@@ -1,225 +1,226 @@
-"""
-Telnyx Webhook Handlers.
-
-Processes incoming webhook events from Telnyx for call management.
-"""
+"""Verify raw webhook bodies, validate event scope and admit bounded background work."""
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import TYPE_CHECKING, Optional
+import math
+import sqlite3
+import threading
+from collections.abc import Callable
+from hashlib import sha256
+from urllib.parse import urlsplit
 
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request
 
+from cli_bulk_caller.config import is_number, web_url
 from cli_bulk_caller.exceptions import WebhookError
-from cli_bulk_caller.models import CallTranscriptionResult
-
-if TYPE_CHECKING:
-    from cli_bulk_caller.services import CallService, TranscriptionService, OutputService
+from cli_bulk_caller.models import Call, CallTranscriptionResult
+from cli_bulk_caller.services import CallService, OutputService, TranscriptionService
+from cli_bulk_caller.webhooks.queue import EventQueue
 
 logger = logging.getLogger(__name__)
+EVENTS = {"call.initiated", "call.answered", "call.hangup", "call.recording.saved"}
+
+
+def field(payload: dict, key: str) -> str:
+    value = payload.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str) or not value.strip() or len(value) > 512:
+        raise WebhookError(f"Invalid {key}")
+    return value
+
+
+def recording_source(payload: dict, preferred: str, local: bool) -> tuple[str, str]:
+    for key in ("recording_urls", "public_recording_urls"):
+        urls = payload.get(key)
+        if not isinstance(urls, dict):
+            continue
+        for fmt in dict.fromkeys((preferred, "mp3", "wav")):
+            url = urls.get(fmt)
+            if not isinstance(url, str):
+                continue
+            if web_url(url, https=True) or (
+                local and web_url(url) and urlsplit(url).hostname in ("127.0.0.1", "::1")
+            ):
+                return url, fmt
+    raise WebhookError("Missing or invalid recording URL")
+
+
+def duration(payload: dict) -> float | None:
+    if payload.get("duration_seconds") is None:
+        return None
+    try:
+        seconds = float(payload["duration_seconds"])
+    except (ValueError, TypeError, OverflowError):
+        raise WebhookError("Invalid duration") from None
+    if not math.isfinite(seconds) or seconds < 0:
+        raise WebhookError("Invalid duration")
+    return seconds
 
 
 class WebhookHandler:
-    """
-    Handler for Telnyx webhook events.
-    
-    Processes call events and triggers appropriate actions
-    like playback, recording, and transcription.
-    
-    Attributes:
-        call_service: Service for managing calls.
-        transcription_service: Service for transcribing recordings.
-        output_service: Service for writing results.
-    """
-    
     def __init__(
         self,
         call_service: CallService,
         transcription_service: TranscriptionService,
         output_service: OutputService,
     ) -> None:
-        """
-        Initialize the webhook handler.
-        
-        Args:
-            call_service: Service for managing calls.
-            transcription_service: Service for transcriptions.
-            output_service: Service for writing results.
-        """
         self.call_service = call_service
         self.transcription_service = transcription_service
         self.output_service = output_service
-        
-        logger.info("WebhookHandler initialized")
-    
-    def handle_event(self, payload: dict) -> dict:
-        """
-        Handle an incoming webhook event.
-        
-        Args:
-            payload: The webhook payload from Telnyx.
-            
-        Returns:
-            Response dictionary.
-        """
+        self.settings = call_service.settings
+        self.queue = EventQueue(output_service.output_path, self.settings.max_workers)
+        self._lock = threading.Lock()
+        self._failed = 0
+
+    @property
+    def failures(self) -> int:
+        return self._failed + int(self.queue.storage_error)
+
+    def _run(self, work: Callable[[], None], call: Call, stage: str) -> None:
         try:
-            data = payload.get("data", {})
-            event_type = data.get("event_type", "")
-            event_payload = data.get("payload", {})
-            
-            logger.info(f"Received webhook event: {event_type}")
-            
-            handlers = {
-                "call.initiated": self._handle_call_initiated,
-                "call.answered": self._handle_call_answered,
-                "call.hangup": self._handle_call_hangup,
-                "call.recording.saved": self._handle_recording_saved,
-            }
-            
-            handler = handlers.get(event_type)
-            if handler:
-                return handler(event_payload)
-            else:
-                logger.debug(f"Unhandled event type: {event_type}")
-                return {"status": "ignored", "event_type": event_type}
-                
-        except Exception as e:
-            logger.error(f"Error handling webhook: {e}")
-            raise WebhookError(f"Failed to process webhook: {e}")
-    
-    def _handle_call_initiated(self, payload: dict) -> dict:
-        """Handle call.initiated event."""
-        call_control_id = payload.get("call_control_id")
-        logger.info(f"Call initiated: {call_control_id}")
-        return {"status": "ok", "event": "call.initiated"}
-    
-    def _handle_call_answered(self, payload: dict) -> dict:
-        """Handle call.answered event - start playback and recording."""
-        call_control_id = payload.get("call_control_id")
-        
-        if not call_control_id:
-            logger.warning("No call_control_id in call.answered event")
-            return {"status": "error", "message": "Missing call_control_id"}
-        
-        try:
-            self.call_service.handle_call_answered(call_control_id)
-            logger.info(f"Started playback and recording for call: {call_control_id}")
-            return {"status": "ok", "event": "call.answered"}
-        except Exception as e:
-            logger.error(f"Error handling call.answered: {e}")
-            return {"status": "error", "message": str(e)}
-    
-    def _handle_call_hangup(self, payload: dict) -> dict:
-        """Handle call.hangup event."""
-        call_control_id = payload.get("call_control_id")
-        duration = payload.get("duration_seconds")
-        
-        if call_control_id:
-            call = self.call_service.handle_call_hangup(call_control_id, duration)
-            logger.info(f"Call hung up: {call_control_id}, duration: {duration}s")
-        
-        return {"status": "ok", "event": "call.hangup"}
-    
-    def _handle_recording_saved(self, payload: dict) -> dict:
-        """Handle call.recording.saved event - download and transcribe."""
-        call_control_id = payload.get("call_control_id")
-        recording_urls = payload.get("public_recording_urls", {})
-        recording_url = recording_urls.get("mp3") or recording_urls.get("wav")
-        
-        if not call_control_id or not recording_url:
-            logger.warning("Missing call_control_id or recording_url in recording.saved event")
-            return {"status": "error", "message": "Missing required fields"}
-        
-        call = self.call_service.get_call(call_control_id)
-        if not call:
-            logger.warning(f"Call not found for recording: {call_control_id}")
-            return {"status": "error", "message": "Call not found"}
-        
-        # Set recording URL
-        self.call_service.set_recording_url(call_control_id, recording_url)
-        
-        try:
-            # Transcribe the recording
-            logger.info(f"Transcribing recording for call: {call_control_id}")
-            result = self.transcription_service.transcribe_url(
-                recording_url,
-                filename=f"call_{call_control_id}.mp3",
+            work()
+        except Exception as exc:
+            with self._lock:
+                self._failed += 1
+            # Never print SDK error bodies, phone numbers, tokens or signed URLs.
+            reason = str(exc) if isinstance(exc, WebhookError) else type(exc).__name__
+            logger.error("%s failed (%s)", stage, reason)
+            call.mark_failed(reason)
+            self.call_service.retain_metadata(call)
+            self.output_service.write_failure(call.from_number, call.to_number, stage, reason)
+            if isinstance(exc, (ValueError, OSError)):
+                raise
+
+    def _record(self, call: Call, url: str, fmt: str, seconds: float | None) -> None:
+        result = self.transcription_service.transcribe_url(url, filename=f"recording.{fmt}")
+        if not result.is_success:
+            raise WebhookError(result.error_message or "Transcription failed")
+        self.output_service.write_call_result(
+            CallTranscriptionResult(
+                call.from_number,
+                call.to_number,
+                result.text,
+                seconds if seconds is not None else call.duration_seconds or 0,
+                call.call_control_id,
             )
-            
-            if result.is_success:
-                # Update call with transcription
-                call.mark_transcribed(result.text)
-                
-                # Write result to output
-                call_result = CallTranscriptionResult(
-                    from_number=call.from_number,
-                    to_number=call.to_number,
-                    transcription=result.text,
-                    duration_seconds=call.duration_seconds or 0,
-                    call_control_id=call_control_id,
-                )
-                self.output_service.write_call_result(call_result)
-                
-                logger.info(f"Transcription complete for call: {call_control_id}")
-                
-                # Remove from active calls
-                self.call_service.remove_call(call_control_id)
-                
-                return {
-                    "status": "ok",
-                    "event": "recording.transcribed",
-                    "transcription_length": len(result.text),
-                }
-            else:
-                logger.error(f"Transcription failed for call {call_control_id}: {result.error_message}")
-                return {"status": "error", "message": result.error_message}
-                
-        except Exception as e:
-            logger.error(f"Error transcribing recording: {e}")
-            return {"status": "error", "message": str(e)}
+        )
+        call.mark_transcribed(result.text)
+        self.call_service.retain_metadata(call)
+
+    def handle_event(self, payload: dict) -> dict:
+        data = payload.get("data")
+        if not isinstance(data, dict) or not (kind := field(data, "event_type")):
+            raise WebhookError("Missing event type")
+        if kind not in EVENTS:
+            return {"status": "ignored"}
+        body = data.get("payload")
+        if not isinstance(body, dict):
+            raise WebhookError("Missing payload")
+        s = self.settings
+        source = field(body, "from")
+        connection = field(body, "connection_id")
+        if (
+            (connection and connection != s.telnyx_connection_id)
+            or (source and source != s.telnyx_from_number)
+            or body.get("direction") == "incoming"
+        ):
+            return {"status": "ignored"}
+        control = field(body, "call_control_id")
+        leg = field(body, "call_leg_id")
+        target = field(body, "to")
+        event = field(data, "id")
+        seconds = duration(body)
+        recording = kind == "call.recording.saved"
+        if recording:
+            url, fmt = recording_source(
+                body, s.recording_format, s.webhook_host in ("127.0.0.1", "::1")
+            )
+        if not control and not (recording and leg):
+            raise WebhookError("Missing call identifier")
+
+        known = self.call_service.get_call(control) or self.call_service.by_leg(leg)
+        if known:
+            if (control and control != known.call_control_id) or (
+                target and target != known.to_number
+            ):
+                raise WebhookError("Conflicting call details")
+            control = known.call_control_id
+        identity = (field(body, "recording_id") or leg or control) if recording else control
+        keys = {sha256(f"{kind}:{identity}".encode()).digest()}
+        if event:
+            keys.add(sha256(f"event:{event}".encode()).digest())
+        cause = field(body, "hangup_cause")
+
+        def make_work() -> Callable[[], None]:
+            if not known and (not source or not is_number(target)):
+                raise WebhookError("Unknown call without matching from and to")
+            call = self.call_service.register(
+                control or leg, known.to_number if known else target, leg
+            )
+
+            def process() -> None:
+                if recording:
+                    self._record(call, url, fmt, seconds)
+                elif kind == "call.answered":
+                    self.call_service.handle_call_answered(control)
+                elif kind == "call.hangup":
+                    self.call_service.handle_call_hangup(control, seconds)
+                    if cause in {
+                        "call_rejected",
+                        "timeout",
+                        "user_busy",
+                        "not_found",
+                        "no_answer",
+                        "originator_cancel",
+                    }:
+                        raise WebhookError(cause)
+                    self.call_service.retain_metadata(call)
+
+            return lambda: self._run(process, call, kind)
+
+        status = self.queue.submit(control or leg, keys, recording, make_work)
+        return {"status": status, "event": kind}
+
+    def close(self) -> None:
+        self.queue.close()
 
 
 def create_webhook_blueprint(handler: WebhookHandler) -> Blueprint:
-    """
-    Create a Flask blueprint for Telnyx webhooks.
-    
-    Args:
-        handler: The WebhookHandler instance.
-        
-    Returns:
-        Flask Blueprint configured with webhook routes.
-    """
     bp = Blueprint("webhooks", __name__, url_prefix="/webhook")
-    
-    @bp.route("", methods=["POST"])
-    @bp.route("/", methods=["POST"])
-    def webhook():
-        """Main webhook endpoint for Telnyx events."""
+
+    @bp.post("")
+    @bp.post("/")
+    @bp.post("/call-recording-saved")
+    def webhook() -> tuple[dict, int]:
         if not request.is_json:
-            return jsonify({"error": "Expected JSON"}), 400
-        
-        payload = request.get_json()
-        result = handler.handle_event(payload)
-        return jsonify(result), 200
-    
-    @bp.route("/call-recording-saved", methods=["POST"])
-    def recording_saved():
-        """Dedicated endpoint for recording saved events."""
-        if not request.is_json:
-            return jsonify({"error": "Expected JSON"}), 400
-        
-        payload = request.get_json()
-        # Wrap in expected format if needed
-        if "data" not in payload:
+            return {"error": "Expected JSON"}, 400
+        if not handler.settings.allow_unsigned:
+            try:
+                handler.call_service.adapter.verify(request.get_data(), dict(request.headers))
+            except json.JSONDecodeError:
+                return {"error": "Invalid JSON"}, 400
+            except (ValueError, OverflowError):
+                return {"error": "Invalid signature"}, 401
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return {"error": "Invalid JSON"}, 400
+        if request.path.endswith("/call-recording-saved") and "data" not in payload:
             payload = {"data": {"event_type": "call.recording.saved", "payload": payload}}
-        
-        result = handler.handle_event(payload)
-        return jsonify(result), 200
-    
-    @bp.route("/health", methods=["GET"])
-    def health():
-        """Health check endpoint."""
-        return jsonify({"status": "healthy"}), 200
-    
+        try:
+            result = handler.handle_event(payload)
+        except WebhookError as exc:
+            return {"error": str(exc)}, 400
+        except (OSError, sqlite3.Error):
+            return {"error": "Output unavailable"}, 503
+        return result, 503 if result["status"] == "busy" else 200
+
+    @bp.get("/health")
+    def health() -> tuple[dict, int]:
+        if handler.queue.storage_error:
+            return {"status": "unavailable"}, 503
+        return {"status": "healthy"}, 200
+
     return bp

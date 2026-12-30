@@ -6,13 +6,11 @@ Provides clear, specific error types for better error handling.
 
 from __future__ import annotations
 
-from typing import Optional
-
 
 class TelnyxTranscribeError(Exception):
     """Base exception for all Telnyx Transcribe errors."""
-    
-    def __init__(self, message: str, details: Optional[dict] = None) -> None:
+
+    def __init__(self, message: str, details: dict | None = None) -> None:
         super().__init__(message)
         self.message = message
         self.details = details or {}
@@ -20,20 +18,20 @@ class TelnyxTranscribeError(Exception):
 
 class ConfigurationError(TelnyxTranscribeError):
     """Raised when configuration is invalid or missing."""
-    
-    def __init__(self, message: str, missing_keys: Optional[list[str]] = None) -> None:
+
+    def __init__(self, message: str, missing_keys: list[str] | None = None) -> None:
         super().__init__(message, {"missing_keys": missing_keys or []})
         self.missing_keys = missing_keys or []
 
 
 class TelnyxAPIError(TelnyxTranscribeError):
     """Raised when a Telnyx API call fails."""
-    
+
     def __init__(
         self,
         message: str,
-        status_code: Optional[int] = None,
-        api_error: Optional[str] = None,
+        status_code: int | None = None,
+        api_error: str | None = None,
     ) -> None:
         super().__init__(message, {"status_code": status_code, "api_error": api_error})
         self.status_code = status_code
@@ -42,12 +40,12 @@ class TelnyxAPIError(TelnyxTranscribeError):
 
 class CallError(TelnyxTranscribeError):
     """Raised when a call operation fails."""
-    
+
     def __init__(
         self,
         message: str,
-        call_control_id: Optional[str] = None,
-        phone_number: Optional[str] = None,
+        call_control_id: str | None = None,
+        phone_number: str | None = None,
     ) -> None:
         super().__init__(
             message,
@@ -59,11 +57,11 @@ class CallError(TelnyxTranscribeError):
 
 class TranscriptionError(TelnyxTranscribeError):
     """Raised when transcription fails."""
-    
+
     def __init__(
         self,
         message: str,
-        filename: Optional[str] = None,
+        filename: str | None = None,
         retry_count: int = 0,
     ) -> None:
         super().__init__(message, {"filename": filename, "retry_count": retry_count})
@@ -73,12 +71,12 @@ class TranscriptionError(TelnyxTranscribeError):
 
 class RecordingError(TelnyxTranscribeError):
     """Raised when recording retrieval fails."""
-    
+
     def __init__(
         self,
         message: str,
-        recording_url: Optional[str] = None,
-        call_control_id: Optional[str] = None,
+        recording_url: str | None = None,
+        call_control_id: str | None = None,
     ) -> None:
         super().__init__(
             message,
@@ -90,12 +88,12 @@ class RecordingError(TelnyxTranscribeError):
 
 class WebhookError(TelnyxTranscribeError):
     """Raised when webhook processing fails."""
-    
+
     def __init__(
         self,
         message: str,
-        event_type: Optional[str] = None,
-        payload: Optional[dict] = None,
+        event_type: str | None = None,
+        payload: dict | None = None,
     ) -> None:
         super().__init__(message, {"event_type": event_type})
         self.event_type = event_type
