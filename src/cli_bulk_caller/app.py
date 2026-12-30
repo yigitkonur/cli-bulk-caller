@@ -50,7 +50,7 @@ class Application:
     def flask_app(self) -> Flask:
         try:
             self.handler.queue.prepare()
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             raise ConfigurationError("Webhook receipt database unavailable") from None
         app = Flask(__name__)
         app.config.update(

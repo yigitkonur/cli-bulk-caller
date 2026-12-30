@@ -134,6 +134,9 @@ class CallService:
             call = self.active_calls.get(call_control_id)
             if call and call.is_active:
                 call.mark_completed(duration)
+            elif call and call.duration_seconds is None and duration is not None:
+                # A recording error can end processing before the phone hangs up.
+                call.duration_seconds = duration
             return call
 
     def set_recording_url(self, call_control_id: str, recording_url: str) -> Call | None:

@@ -16,6 +16,13 @@ FILE_HEADER = ["Filename", "Transcription", "Duration (seconds)", "Language"]
 FAILURE_HEADER = ["From Number", "To Number", "Stage", "Error"]
 
 
+def needs_separator(path: Path) -> bool:
+    """Inspect the final byte of a nonempty file without moving the text writer."""
+    with path.open("rb") as source:
+        source.seek(-1, os.SEEK_END)
+        return source.read(1) not in (b"\r", b"\n")
+
+
 class OutputService:
     def __init__(
         self, output_path: str | Path, format: str = "tsv", write_header: bool = True
@@ -43,7 +50,7 @@ class OutputService:
         is_failure = path == self.failure_path
         delimiter = "," if self.format == "csv" and not is_failure else "\t"
         with path.open("a+", newline="", encoding="utf-8") as file:
-            size = file.tell()
+            size = os.fstat(file.fileno()).st_size
             writer = csv.writer(file, delimiter=delimiter)
             if is_failure or self._write_header:
                 if not size:
@@ -52,11 +59,10 @@ class OutputService:
                     file.seek(0)
                     if next(csv.reader(file, delimiter=delimiter), None) != header:
                         raise ValueError(f"Unexpected output header in {path}")
+                    file.seek(0, os.SEEK_END)
             if row is not None:
-                if size:
-                    file.seek(size - 1)
-                    if file.buffer.read(1) not in (b"\r", b"\n"):
-                        file.write("\n")
+                if size and needs_separator(path):
+                    file.write("\n")
                 writer.writerow(row)
             file.flush()
             os.fsync(file.fileno())
@@ -67,6 +73,8 @@ class OutputService:
         path.parent.mkdir(parents=True, exist_ok=True)
         if self.format == "jsonl":
             with path.open("a", encoding="utf-8") as file:
+                if os.fstat(file.fileno()).st_size and needs_separator(path):
+                    file.write("\n")
                 file.write(json.dumps(record) + "\n")
                 file.flush()
                 os.fsync(file.fileno())

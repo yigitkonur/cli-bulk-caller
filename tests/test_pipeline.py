@@ -459,3 +459,93 @@ def test_streamed_size_limit_before_upload(settings, provider, monkeypatch):
         result = service.transcribe_url(base + "/demo.wav")
     assert not result.is_success and "25 MB" in result.error_message
     assert [path for path, _ in requests] == ["demo.wav"]
+
+
+def test_unknown_leg_retries_on_one_control_queue(settings, provider):
+    base, requests = provider
+    server = create_app(settings)
+    app_owner = server.extensions["cli_bulk_caller"]
+    client = server.test_client()
+    data = event(
+        "recording.saved", recording_id="retry", recording_urls={"wav": base + "/demo.wav"}
+    )
+    del data["data"]["payload"]["call_control_id"]
+    raw, headers = signed(data)
+    try:
+        early = client.post("/webhook", data=raw, headers=headers)
+        app_owner.start_calls([TO])
+        assert list(app_owner.call_service.active_calls) == ["control"]
+        assert early.status_code == 503 and early.headers["Retry-After"] == "1"
+        assert [path for path, _ in requests] == ["calls"]
+        assert client.post("/webhook", data=raw, headers=headers).json["status"] == "queued"
+        assert client.post("/webhook", data=raw, headers=headers).json["status"] == "duplicate"
+    finally:
+        app_owner.cleanup()
+    restarted = create_app(settings)
+    try:
+        replay = restarted.test_client().post("/webhook", data=raw, headers=headers)
+        assert replay.json["status"] == "duplicate"
+    finally:
+        restarted.extensions["cli_bulk_caller"].cleanup()
+    assert [path for path, _ in requests] == ["calls", "demo.wav", "audio/transcriptions"]
+    assert len(rows()) == 2
+
+
+def test_hangup_after_recording_failure_keeps_duration(settings, monkeypatch):
+    from threading import Event
+
+    from cli_bulk_caller.models import CallStatus
+
+    server = create_app(settings)
+    app_owner = server.extensions["cli_bulk_caller"]
+    client = server.test_client()
+    adapter = app_owner.call_service.adapter
+    release = Event()
+
+    def fail_recording(_control):
+        assert release.wait(5)
+        raise RuntimeError("recording unavailable")
+
+    monkeypatch.setattr(adapter, "playback", lambda _control: None)
+    monkeypatch.setattr(adapter, "record", fail_recording)
+    try:
+        for data in (event("answered"), event("hangup", duration_seconds=13.5)):
+            raw, headers = signed(data)
+            assert client.post("/webhook", data=raw, headers=headers).json["status"] == "queued"
+    finally:
+        release.set()
+        app_owner.cleanup()
+    call = app_owner.call_service.by_leg("leg")
+    assert call.status == CallStatus.FAILED
+    assert call.duration_seconds == 13.5
+
+
+def test_invalid_receipt_directory_is_configuration_error(settings):
+    from cli_bulk_caller.exceptions import ConfigurationError
+
+    Path("regular-file").touch()
+    settings.output_file = Path("regular-file/results.tsv")
+    application = Application(settings)
+    try:
+        with pytest.raises(ConfigurationError, match="receipt database"):
+            application.flask_app()
+    finally:
+        application.cleanup()
+
+
+def test_append_after_unterminated_utf8_row():
+    service = OutputService("custom.tsv")
+    service.write_transcription_result(TranscriptionResult.success("first", "first", language="ü"))
+    path = service.output_path
+    path.write_bytes(path.read_bytes().rstrip(b"\r\n"))
+    service.write_transcription_result(TranscriptionResult.success("second", "next"))
+    assert rows()[1:] == [["first", "first", "", "ü"], ["second", "next", "", ""]]
+
+
+def test_append_after_unterminated_json_line():
+    service = OutputService("output.jsonl", format="jsonl")
+    service.output_path.write_text('{"row":["first"]}')
+    service.write_transcription_result(TranscriptionResult.success("second", "next"))
+    assert [
+        json.loads(line)["row"][0] for line in service.output_path.read_text().splitlines()
+    ] == ["first", "second"]

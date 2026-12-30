@@ -111,7 +111,10 @@ TSV files. In particular, `OUTPUT_FILE` now applies to both modes.
   correlates by control or leg ID. Downloads require HTTPS except for loopback
   fixtures on a loopback listener. Redirects are disabled. Unknown calls require
   the configured caller in `from` and a valid `to`. Foreign connections and inbound
-  events are ignored. Recent completed call metadata is kept for late events
+  events are ignored. A recording with only an unknown leg ID receives 503 with
+  `Retry-After: 1`. Retry the same event after the dial response or a webhook
+  links that leg to a control ID. No work or receipt is created for the refusal.
+  Recent completed call metadata is kept for late events
   (up to 1,024 calls). A restart loses in-memory call metadata.
 - A 200 response with `queued` acknowledges admission. Jobs run in order per call.
   Controls and recordings use separate worker pools. Full or closing queues return
